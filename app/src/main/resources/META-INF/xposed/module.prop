@@ -1,0 +1,8 @@
+name=LeicaCameraHook
+version=1.0.0
+versionCode=1
+author=suzuki
+description=Runtime LSPosed hooks for Xiaomi HyperOS Camera (6.7.000620.4): Leica watermark, theme, shutter sound, filters, and hidden Lab Options
+minApiVersion=102
+targetApiVersion=102
+staticScope=false
