@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "LeicaCameraHook"
+rootProject.name = "PeridotTweaks"
 include(":app")

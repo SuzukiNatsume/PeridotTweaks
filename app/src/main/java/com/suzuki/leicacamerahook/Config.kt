@@ -6,6 +6,10 @@ object Config {
     const val PREFS_NAME = "leica_camera_hook"
 
     const val KEY_ENABLED = "enabled"
+    const val KEY_STACKED_SIGNAL = "stacked_signal_enabled"
+    const val KEY_VISUAL_EFFECTS = "visual_effects_enabled"
+    const val KEY_BATTERY_DETAILS = "battery_details_enabled"
+    const val KEY_RECORDER_120 = "recorder_120_enabled"
     const val KEY_LEICA_WATERMARK = "leica_watermark"
     const val KEY_LEICA_THEME = "leica_theme"
     const val KEY_LEICA_SHUTTER_AND_CV = "leica_shutter_and_cv"
@@ -28,6 +32,22 @@ object Config {
 
     fun isEnabled(prefs: SharedPreferences?): Boolean =
         prefs?.getBoolean(KEY_ENABLED, true) ?: true
+
+    @JvmStatic
+    fun isStackedSignal(prefs: SharedPreferences?): Boolean =
+        isEnabled(prefs) && (prefs?.getBoolean(KEY_STACKED_SIGNAL, true) ?: true)
+
+    @JvmStatic
+    fun isVisualEffects(prefs: SharedPreferences?): Boolean =
+        isEnabled(prefs) && (prefs?.getBoolean(KEY_VISUAL_EFFECTS, true) ?: true)
+
+    @JvmStatic
+    fun isBatteryDetails(prefs: SharedPreferences?): Boolean =
+        isEnabled(prefs) && (prefs?.getBoolean(KEY_BATTERY_DETAILS, true) ?: true)
+
+    @JvmStatic
+    fun isRecorder120(prefs: SharedPreferences?): Boolean =
+        isEnabled(prefs) && (prefs?.getBoolean(KEY_RECORDER_120, true) ?: true)
 
     fun isLeicaWatermark(prefs: SharedPreferences?): Boolean =
         prefs?.getBoolean(KEY_LEICA_WATERMARK, true) ?: true

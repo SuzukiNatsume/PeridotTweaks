@@ -7,6 +7,8 @@ local.properties
 *.apk
 *.aab
 *.ap_
+*.zip
+*.log
 
 # IDE & OS
 .idea/

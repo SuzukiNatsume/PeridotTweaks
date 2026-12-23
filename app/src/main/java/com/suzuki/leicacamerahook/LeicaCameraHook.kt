@@ -12,16 +12,15 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Runtime LSPosed (API 102) hook module for Xiaomi HyperOS Camera (com.android.camera).
  *
- * Verified against MiuiCamera v6.7.000620.4 (OS4.0.3.0.XNPCNXM / peridot).
- * Every hook is wrapped in runCatching so a future camera update will never crash the host app.
+ * Every hook is wrapped in runCatching so incompatible camera updates do not crash the host app.
  */
-class LeicaCameraHook : XposedModule() {
+class LeicaCameraHook(private val module: XposedModule) {
 
     companion object {
         private const val TAG = "LeicaCameraHook"
         private const val TARGET_PACKAGE = "com.android.camera"
 
-        // Obfuscated com.mi.device.Common base class in MiuiCamera 6.7.000620.4
+        // Obfuscated com.mi.device.Common base class in MiuiCamera.
         private const val COMMON_CLASS =
             "\u8f6d\u8f61\u8f63\u8f20\u8f63\u8f67\u8f20\u8f6a\u8f6b\u8f78\u8f67\u8f6d\u8f6b\u8f20\u8f6d\u8f61\u8f63\u8f63\u8f61\u8f60\u8f20\u8f4d\u8f61\u8f63\u8f63\u8f61\u8f60"
 
@@ -70,10 +69,10 @@ class LeicaCameraHook : XposedModule() {
     @Volatile
     private var remotePrefs: SharedPreferences? = null
 
-    override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
+    fun install(param: XposedModuleInterface.PackageLoadedParam) {
         if (param.packageName != TARGET_PACKAGE || !param.isFirstPackage) return
 
-        remotePrefs = runCatching { getRemotePreferences(Config.PREFS_NAME) }
+        remotePrefs = runCatching { module.getRemotePreferences(Config.PREFS_NAME) }
             .onFailure { Log.w(TAG, "Failed to read remote prefs, using defaults: ${it.message}") }
             .getOrNull()
 
@@ -83,7 +82,7 @@ class LeicaCameraHook : XposedModule() {
         }
 
         val cl = param.defaultClassLoader
-        Log.i(TAG, "Installing hooks for $TARGET_PACKAGE (v6.7.000620.4 targets)")
+        Log.i(TAG, "Installing hooks for $TARGET_PACKAGE")
 
         // 1. SystemProperties wrappers (Vr.g.b / Vr.g.c) — must hook before Va.d.<clinit> runs!
         hookSystemProperties(cl)
@@ -185,8 +184,8 @@ class LeicaCameraHook : XposedModule() {
                 Boolean::class.javaPrimitiveType,
             )
             if (hookedMethods.add(method)) {
-                deoptimize(method)
-                hook(method).intercept { chain: Chain ->
+                module.deoptimize(method)
+                module.hook(method).intercept { chain: Chain ->
                     val reqId = (chain.getArg(0) as? Int)?.takeIf { it >= 0 } ?: 0
                     val mode = chain.getArg(1) as? Int ?: 0
                     val res = chain.proceed() as? Int ?: return@intercept reqId
@@ -223,8 +222,8 @@ class LeicaCameraHook : XposedModule() {
             val aMethod = n9j1Class.getDeclaredMethod("a", laE0Class, Any::class.java)
 
             if (hookedMethods.add(qMethod)) {
-                deoptimize(qMethod)
-                hook(qMethod).intercept { chain: Chain ->
+                module.deoptimize(qMethod)
+                module.hook(qMethod).intercept { chain: Chain ->
                     val arg = chain.getArg(0)
                     if (arg != null && zTag != null) {
                         val configs = j0Method.invoke(arg)
@@ -251,8 +250,8 @@ class LeicaCameraHook : XposedModule() {
             val bField = devClass.getDeclaredField("b").apply { isAccessible = true }
             val jMethod = devClass.getDeclaredMethod("j", paramClass)
             if (hookedMethods.add(jMethod)) {
-                deoptimize(jMethod)
-                hook(jMethod).intercept { chain: Chain ->
+                module.deoptimize(jMethod)
+                module.hook(jMethod).intercept { chain: Chain ->
                     val self = chain.thisObject
                     val variant = if (self != null) bField.getInt(self) else -1
                     if (variant == 0) {
@@ -281,8 +280,8 @@ class LeicaCameraHook : XposedModule() {
             runCatching {
                 val clazz = cl.loadClass(SYS_PROP_HELPER_CLASS)
                 val method = clazz.getDeclaredMethod("b", String::class.java, String::class.java)
-                deoptimize(method)
-                hook(method).intercept { chain: Chain ->
+                module.deoptimize(method)
+                module.hook(method).intercept { chain: Chain ->
                     val key = chain.getArg(0) as? String
                     if (key == "ro.theme_customize") {
                         Log.i(TAG, "Spoofing ro.theme_customize = LCC")
@@ -309,8 +308,8 @@ class LeicaCameraHook : XposedModule() {
         runCatching {
             val clazz = cl.loadClass(SYS_PROP_HELPER_CLASS)
             val method = clazz.getDeclaredMethod("c", String::class.java, Boolean::class.javaPrimitiveType)
-            deoptimize(method)
-            hook(method).intercept { chain: Chain ->
+            module.deoptimize(method)
+            module.hook(method).intercept { chain: Chain ->
                 val key = chain.getArg(0) as? String
                 val forced = if (key != null) boolOverrides[key] else null
                 if (forced != null) {
@@ -333,8 +332,8 @@ class LeicaCameraHook : XposedModule() {
             // n9.g.j2(n9.f) -> true (unlocks 0x800 4K + 0x3c 60fps in ComponentConfigVideoQuality)
             val j2 = capsUtilClass.getDeclaredMethod("j2", capsClass)
             if (hookedMethods.add(j2)) {
-                deoptimize(j2)
-                hook(j2).intercept { chain: Chain -> chain.getArg(0) != null }
+                module.deoptimize(j2)
+                module.hook(j2).intercept { chain: Chain -> chain.getArg(0) != null }
                 Log.i(TAG, "Hooked VideoFilter4K60(n9.g.j2) -> true")
             }
 
@@ -345,8 +344,8 @@ class LeicaCameraHook : XposedModule() {
             val c2Tag = laX0Class.getDeclaredField("C2").apply { isAccessible = true }.get(null)
             val w0 = capsClass.getDeclaredMethod("W0", laE0Class)
             if (hookedMethods.add(w0)) {
-                deoptimize(w0)
-                hook(w0).intercept { chain: Chain ->
+                module.deoptimize(w0)
+                module.hook(w0).intercept { chain: Chain ->
                     val tag = chain.getArg(0)
                     if (tag != null && tag === c2Tag) {
                         Log.i(TAG, "VideoFilter4K60: bypassing HAL C2 quality cap list")
@@ -368,8 +367,8 @@ class LeicaCameraHook : XposedModule() {
             val filterInfoClass = cl.loadClass("j3.b")
             val bField = filterInfoClass.getDeclaredField("b").apply { isAccessible = true }
             if (hookedMethods.add(mMethod)) {
-                deoptimize(mMethod)
-                hook(mMethod).intercept { chain: Chain ->
+                module.deoptimize(mMethod)
+                module.hook(mMethod).intercept { chain: Chain ->
                     val mode = chain.getArg(0) as? Int ?: 0
                     val res = chain.proceed()
                     if (mode == MODE_VIDEO && res is java.util.ArrayList<*>) {
@@ -403,22 +402,22 @@ class LeicaCameraHook : XposedModule() {
 
             val h2 = capsUtilClass.getDeclaredMethod("H2", capsClass)
             if (hookedMethods.add(h2)) {
-                deoptimize(h2)
-                hook(h2).intercept { chain: Chain -> chain.getArg(0) != null }
+                module.deoptimize(h2)
+                module.hook(h2).intercept { chain: Chain -> chain.getArg(0) != null }
                 Log.i(TAG, "Hooked LeicaTopIcon(n9.g.H2) -> true")
             }
 
             val i2 = capsUtilClass.getDeclaredMethod("I2", capsClass)
             if (hookedMethods.add(i2)) {
-                deoptimize(i2)
-                hook(i2).intercept { chain: Chain -> chain.getArg(0) != null }
+                module.deoptimize(i2)
+                module.hook(i2).intercept { chain: Chain -> chain.getArg(0) != null }
                 Log.i(TAG, "Hooked LeicaTopIcon(n9.g.I2) -> true")
             }
 
             val g0 = capsClass.getDeclaredMethod("G0", Int::class.javaPrimitiveType)
             if (hookedMethods.add(g0)) {
-                deoptimize(g0)
-                hook(g0).intercept { chain: Chain ->
+                module.deoptimize(g0)
+                module.hook(g0).intercept { chain: Chain ->
                     val bit = chain.getArg(0) as? Int
                     if (bit == 0 || bit == 2 || bit == 3) true else chain.proceed()
                 }
@@ -433,8 +432,8 @@ class LeicaCameraHook : XposedModule() {
         runCatching {
             val loaderClass = cl.loadClass(DEVICE_LOADER_CLASS)
             val kMethod = loaderClass.getDeclaredMethod("k")
-            deoptimize(kMethod)
-            hook(kMethod).intercept { chain: Chain ->
+            module.deoptimize(kMethod)
+            module.hook(kMethod).intercept { chain: Chain ->
                 val instance = chain.proceed()
                 if (instance != null) {
                     val runtimeClass = instance.javaClass
@@ -494,8 +493,8 @@ class LeicaCameraHook : XposedModule() {
 
     private fun installReturnTrueHook(method: Method, label: String) {
         if (!hookedMethods.add(method)) return
-        deoptimize(method)
-        hook(method).intercept { _: Chain -> true }
+        module.deoptimize(method)
+        module.hook(method).intercept { _: Chain -> true }
         Log.i(TAG, "Hooked $label -> true")
     }
 }
