@@ -18,7 +18,7 @@
 
 ## 构建
 
-需要 JDK 21 和 Android SDK。
+需要 JDK 21 和 Android SDK。Release 签名密钥默认从 `~/.android/peridottweaks-release/` 读取。
 
 ```bash
 ./gradlew bundlePeridotTweaks

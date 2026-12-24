@@ -3,6 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val releaseKeystore = File(System.getProperty("user.home"), ".android/peridottweaks-release/release.p12")
+val releasePassword = File(System.getProperty("user.home"), ".android/peridottweaks-release/password")
+val hasReleaseKeystore = releaseKeystore.isFile && releasePassword.isFile
+
 android {
     namespace = "io.github.suzukinatsume.stackedsignal"
     compileSdk {
@@ -12,16 +16,31 @@ android {
     }
 
     defaultConfig {
-        applicationId = "io.github.suzukinatsume.stackedsignal"
+        applicationId = "me.suzuki.tweaks"
         minSdk = 33
         targetSdk = 36
         versionCode = 6
         versionName = "3.0"
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = releaseKeystore
+                val password = releasePassword.readText().trim()
+                storePassword = password
+                keyAlias = "peridottweaks"
+                keyPassword = password
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
@@ -47,9 +66,9 @@ dependencies {
 }
 
 tasks.register<Zip>("bundlePeridotTweaks") {
-    dependsOn("assembleDebug")
+    dependsOn("assembleRelease")
     from(rootProject.file("visual"))
-    from(layout.buildDirectory.file("outputs/apk/debug/app-debug.apk")) { rename { "PeridotTweaks.apk" } }
+    from(layout.buildDirectory.file("outputs/apk/release/app-release.apk")) { rename { "PeridotTweaks.apk" } }
     archiveFileName.set("Peridot-Tweaks-3.0.zip")
     destinationDirectory.set(rootProject.layout.buildDirectory.dir("outputs"))
 }
