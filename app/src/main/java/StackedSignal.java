@@ -71,6 +71,7 @@ public final class StackedSignal extends XposedModule {
         SharedPreferences prefs = preferences();
         installVisualMaster(prefs);
         installSlotOrder(loader);
+        installTintSync(loader);
         try {
             Class<?> flow = loader.loadClass("kotlinx.coroutines.flow.Flow");
             Method factory = loader.loadClass("kotlinx.coroutines.flow.StateFlowKt")
@@ -266,5 +267,62 @@ public final class StackedSignal extends XposedModule {
                 return chain.proceed();
             });
         } catch (Exception | LinkageError e) { Log.w(TAG, "Slot order unavailable", e); }
+    }
+
+    // HyperOS status bar headers (CcFakeStatusBarIcons, CcStatusBarIcons, Keyguard/Shade headers)
+    // drive icon colors via MiuiLightDarkIconManager -> ModernStatusBarView.onLightDarkTintChanged,
+    // which dispatches to ModernStatusBarViewBinding.onDarkChanged(int, boolean, boolean).
+    // AOSP's SingleBindableStatusBarComposeIconView binding (used by stacked_mobile) never overrides
+    // MIUI's onDarkChanged and only listens to onIconTintChanged/onDecorTintChanged, leaving the
+    // stacked signal icon stuck at its initial white (-1) during Control Center animations on light apps.
+    private void installTintSync(ClassLoader loader) {
+        try {
+            Class<?> modern = loader.loadClass(
+                    "com.android.systemui.statusbar.pipeline.shared.ui.view.ModernStatusBarView");
+            Class<?> composeIcon = loader.loadClass(
+                    "com.android.systemui.statusbar.pipeline.shared.ui.view.SingleBindableStatusBarComposeIconView");
+            Class<?> ext = loader.loadClass("com.android.systemui.statusbar.DarkIconDispatcherExt");
+            Class<?> bindingClass = loader.loadClass(
+                    "com.android.systemui.statusbar.pipeline.shared.ui.binder.ModernStatusBarViewBinding");
+            Field areasField = field(modern, "mAreas");
+            Field tintField = field(modern, "mTint");
+            Field intensityField = field(modern, "mDarkIntensity");
+            Field bindingField = field(modern, "binding");
+            Method extGetTint = ext.getDeclaredMethod(
+                    "getTint", java.util.Collection.class, android.view.View.class, int.class);
+            extGetTint.setAccessible(true);
+            Method extGetDarkIntensity = ext.getDeclaredMethod(
+                    "getDarkIntensity", java.util.ArrayList.class, android.view.View.class, float.class);
+            extGetDarkIntensity.setAccessible(true);
+            Method onIconTintChanged = bindingClass.getDeclaredMethod("onIconTintChanged", int.class, int.class);
+            Method onDecorTintChanged = bindingClass.getDeclaredMethod("onDecorTintChanged", int.class);
+            Method onLightDark = modern.getDeclaredMethod(
+                    "onLightDarkTintChanged", int.class, int.class, boolean.class);
+            hook(onLightDark).intercept(chain -> {
+                Object result = chain.proceed();
+                Object view = chain.getThisObject();
+                if (!composeIcon.isInstance(view)) return result;
+                try {
+                    Object binding = bindingField.get(view);
+                    if (binding == null) return result;
+                    int lightColor = (Integer) chain.getArg(0);
+                    int darkColor = (Integer) chain.getArg(1);
+                    boolean useTint = (Boolean) chain.getArg(2);
+                    Object areas = areasField.get(view);
+                    int tintColor = (Integer) extGetTint.invoke(null, areas, view, tintField.getInt(view));
+                    float intensity = (Float) extGetDarkIntensity.invoke(
+                            null, areas, view, intensityField.getFloat(view));
+                    int resolved = useTint ? tintColor : (intensity == 0f ? lightColor : darkColor);
+                    onIconTintChanged.invoke(binding, resolved, resolved);
+                    onDecorTintChanged.invoke(binding, resolved);
+                } catch (Exception | LinkageError e) {
+                    Log.w(TAG, "Stacked signal tint sync", e);
+                }
+                return result;
+            });
+            Log.i(TAG, "Stacked signal tint sync installed");
+        } catch (Exception | LinkageError e) {
+            Log.w(TAG, "Stacked signal tint sync unavailable", e);
+        }
     }
 }
