@@ -5,6 +5,7 @@ import android.util.Log
 import io.github.libxposed.api.XposedInterface.Chain
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
+import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
@@ -12,7 +13,9 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Runtime LSPosed (API 102) hook module for Xiaomi HyperOS Camera (com.android.camera).
  *
- * Every hook is wrapped in runCatching so incompatible camera updates do not crash the host app.
+ * All obfuscated classes, methods, and fields are dynamically resolved from MiuiCamera's DEX
+ * bytecode by [CameraSymbolResolver] and cached per APK build, so hooks stay accurate across
+ * different HyperOS Camera versions without risking mis-hooked shifted symbols.
  */
 class LeicaCameraHook(private val module: XposedModule) {
 
@@ -20,34 +23,21 @@ class LeicaCameraHook(private val module: XposedModule) {
         private const val TAG = "LeicaCameraHook"
         private const val TARGET_PACKAGE = "com.android.camera"
 
-        // Obfuscated com.mi.device.Common base class in MiuiCamera.
-        private const val COMMON_CLASS =
-            "\u8f6d\u8f61\u8f63\u8f20\u8f63\u8f67\u8f20\u8f6a\u8f6b\u8f78\u8f67\u8f6d\u8f6b\u8f20\u8f6d\u8f61\u8f63\u8f63\u8f61\u8f60\u8f20\u8f4d\u8f61\u8f63\u8f63\u8f61\u8f60"
-
-        private const val DATA_ITEM_FEATURE_CLASS = "Te.c"
-        private const val DEVICE_LOADER_CLASS = "bs.e"
-        private const val THEME_HELPER_CLASS = "g2.a"
-        private const val SYS_PROP_HELPER_CLASS = "Vr.g"
-        private const val CAMERA_CAPS_CLASS = "n9.f"
-        private const val CAMERA_CAPS_UTIL_CLASS = "n9.g"
-        private const val ACTUAL_CAMERA_ID_CLASS = "C2.c"
-        private const val MASTER_FILTER_CLASS = "w2.a0"
         private const val STREET_DEVICE_CLASS = "com.android.camera.features.mode.street.b"
-        private const val LEGENDARY_DEVICE_CLASS = "U3.c"
-        private const val MODULE_DEVICE_PARAM_CLASS = "z3.u"
         private const val MODE_VIDEO = 0xa2
         private const val MODE_PHOTO = 0xa3
         private const val MODE_LEGENDARY = 0x100
         private const val OP_MODE_ALGO_UP_NORMAL = 0x9005
 
-        // Video Master Filter IDs (j3.b.b) that lack peridot Video HAL/MIVI support and black-screen preview:
+        // Video Master Filter IDs that lack Video HAL/MIVI support on non-Leica devices and black-screen preview:
         // 248=Chrome, 249=Classic, 250=Contemporary, 251=Eternal, 252=Brass, 253=Teal, 254=IA
         // Keeps working Leica Video filters: 512=Original, 51=Vivid, 52=Natural, 53=B&W, 54=B&W HC, 56=Sepia/Blue
         private val BROKEN_VIDEO_FILTER_IDS = setOf(248, 249, 250, 251, 252, 253, 254)
+        private val KNOWN_VIDEO_FILTER_IDS = setOf(512, 51, 52, 53, 54, 56) + BROKEN_VIDEO_FILTER_IDS
         private const val CLOUD_FILTER_DEVICE_HELPER =
             "com.xiaomi.camera.cloudfilter.util.DeviceHelper"
 
-        // ModeEntry classes
+        // Unobfuscated ModeEntry classes
         private const val LEGENDARY_ENTRY =
             "com.android.camera.features.mode.legendary.LegendaryEnter"
         private const val STREET_ENTRY =
@@ -69,6 +59,9 @@ class LeicaCameraHook(private val module: XposedModule) {
     @Volatile
     private var remotePrefs: SharedPreferences? = null
 
+    @Volatile
+    private var filterIdField: Field? = null
+
     fun install(param: XposedModuleInterface.PackageLoadedParam) {
         if (param.packageName != TARGET_PACKAGE || !param.isFirstPackage) return
 
@@ -84,31 +77,35 @@ class LeicaCameraHook(private val module: XposedModule) {
         val cl = param.defaultClassLoader
         Log.i(TAG, "Installing hooks for $TARGET_PACKAGE")
 
-        // 1. SystemProperties wrappers (Vr.g.b / Vr.g.c) — must hook before Va.d.<clinit> runs!
-        hookSystemProperties(cl)
+        val symbols = runCatching { CameraSymbolResolver.resolve(param.applicationInfo) }
+            .onFailure { Log.e(TAG, "Symbol resolution failed: ${it.message}", it) }
+            .getOrElse { CameraSymbols() }
 
-        // 2. Leica Watermark (Te.c.l2 + Common.V2)
+        // 1. SystemProperties wrappers — must hook before feature static initializers run!
+        hookSystemProperties(cl, symbols)
+
+        // 2. Leica Watermark (DataItemFeature + Common)
         if (Config.isLeicaWatermark(remotePrefs)) {
-            hookBooleanMethod(cl, DATA_ITEM_FEATURE_CLASS, "l2", "LeicaWatermark(Te.c.l2)")
-            hookBooleanMethod(cl, COMMON_CLASS, "V2", "LeicaWatermark(Common.V2)")
+            hookBooleanMethod(cl, symbols.dataItemFeatureClass, symbols.dataItemLeicaWatermark, "LeicaWatermark(DataItemFeature)")
+            hookBooleanMethod(cl, symbols.commonClass, symbols.commonLeicaWatermark, "LeicaWatermark(Common)")
         }
 
-        // 3. Leica Red Theme UI + Leica Resource Provider (Bl.n via Te.c.U / ro.theme_customize=LCC)
+        // 3. Leica Red Theme UI + Leica Resource Provider (ro.theme_customize=LCC + DataItemFeature + ThemeHelper + Common)
         if (Config.isLeicaTheme(remotePrefs) || Config.isForceLeicaTopIcon(remotePrefs)) {
-            hookBooleanMethod(cl, DATA_ITEM_FEATURE_CLASS, "U", "LeicaThemeCustomize(Te.c.U)")
+            hookBooleanMethod(cl, symbols.dataItemFeatureClass, symbols.dataItemThemeCustomize, "LeicaThemeCustomize(DataItemFeature)")
         }
         if (Config.isLeicaTheme(remotePrefs)) {
-            hookBooleanMethod(cl, THEME_HELPER_CLASS, "k", "LeicaRedTheme(g2.a.k)")
-            hookBooleanMethod(cl, COMMON_CLASS, "M4", "LeicaRedTheme(Common.M4)")
-            hookBooleanMethod(cl, COMMON_CLASS, "w9", "LeicaRedTheme(Common.w9)")
+            hookBooleanMethod(cl, symbols.themeHelperClass, symbols.themeHelperMethod, "LeicaRedTheme(ThemeHelper)")
+            hookBooleanMethod(cl, symbols.commonClass, symbols.commonRedTheme1, "LeicaRedTheme(Common.1)")
+            hookBooleanMethod(cl, symbols.commonClass, symbols.commonRedTheme2, "LeicaRedTheme(Common.2)")
         }
 
-        // 4. Leica Shutter Sound & Leica CvType (Common.v4)
+        // 4. Leica Shutter Sound & Leica CvType
         if (Config.isLeicaShutterAndCv(remotePrefs)) {
-            hookBooleanMethod(cl, COMMON_CLASS, "v4", "LeicaShutterAndCv(Common.v4)")
+            hookBooleanMethod(cl, symbols.commonClass, symbols.commonShutterAndCv, "LeicaShutterAndCv(Common)")
         }
 
-        // 5. Leica Cloud Filters (DeviceHelper.isLeiCaDevice)
+        // 5. Leica Cloud Filters (unobfuscated DeviceHelper.isLeiCaDevice)
         if (Config.isLeicaCloudFilter(remotePrefs)) {
             hookBooleanMethod(
                 cl,
@@ -118,156 +115,210 @@ class LeicaCameraHook(private val module: XposedModule) {
             )
         }
 
-        // 5b. Unlock Video filter 1080p30 limit (Common.w4/m2 + n9.g.j2 + n9.f.W0[C2])
+        // 5b. Unlock Video filter 1080p30 limit
         if (Config.isUnlockVideoFilterLimit(remotePrefs)) {
-            hookBooleanMethod(cl, COMMON_CLASS, "w4", "VideoFilter60Fps(Common.w4)")
-            hookBooleanMethod(cl, COMMON_CLASS, "m2", "VideoFilter4K(Common.m2)")
-            hookVideoFilter4K60Caps(cl)
+            hookBooleanMethod(cl, symbols.commonClass, symbols.commonVideoFilter60Fps, "VideoFilter60Fps(Common)")
+            hookBooleanMethod(cl, symbols.commonClass, symbols.commonVideoFilter4K, "VideoFilter4K(Common)")
+            hookVideoFilter4K60Caps(cl, symbols)
         }
 
-        // 5c. Hide broken Leica Video Master Filters (switch rear video filter list cat 12 -> cat 9)
+        // 5c. Hide broken Leica Video Master Filters
         if (Config.isHideBrokenVideoFilters(remotePrefs)) {
-            hookHideBrokenVideoFilters(cl)
+            hookHideBrokenVideoFilters(cl, symbols)
         }
 
-        // 6. Force top-bar Leica CvType icon (spoof HAL CameraCapabilities checks n9.g.H2/I2 & n9.f.G0)
+        // 6. Force top-bar Leica CvType icon (spoof HAL CameraCapabilities checks)
         if (Config.isForceLeicaTopIcon(remotePrefs)) {
-            hookLeicaHalCapabilities(cl)
+            hookLeicaHalCapabilities(cl, symbols)
         }
 
         // 7. Flagship Leica & creative modes
         if (Config.isLegendaryMode(remotePrefs)) {
-            hookBooleanMethod(cl, COMMON_CLASS, "j5", "LegendaryMode(Common.j5)")
+            hookBooleanMethod(cl, symbols.commonClass, symbols.commonLegendaryMode, "LegendaryMode(Common)")
             hookBooleanMethod(cl, LEGENDARY_ENTRY, "support", "LegendaryMode(LegendaryEnter.support)")
         }
         if (Config.isStreetMode(remotePrefs)) {
-            hookBooleanMethod(cl, COMMON_CLASS, "O3", "StreetMode(Common.O3)")
+            hookBooleanMethod(cl, symbols.commonClass, symbols.commonStreetMode, "StreetMode(Common)")
             hookBooleanMethod(cl, STREET_ENTRY, "support", "StreetMode(StreetModuleEntry.support)")
-            hookFastshotColorFix(cl)
+            hookFastshotColorFix(cl, symbols)
         }
         if (Config.isPolaroidMode(remotePrefs)) {
-            hookBooleanMethod(cl, DATA_ITEM_FEATURE_CLASS, "r1", "PolaroidMode(Te.c.r1)")
+            hookBooleanMethod(cl, symbols.dataItemFeatureClass, symbols.dataItemPolaroidMode, "PolaroidMode(DataItemFeature)")
             hookBooleanMethod(cl, POLAROID_ENTRY, "support", "PolaroidMode(PolaroidModuleEntry.support)")
         }
         if (Config.isCloneMode(remotePrefs)) {
-            hookBooleanMethod(cl, DATA_ITEM_FEATURE_CLASS, "C0", "CloneMode(Te.c.C0)")
+            hookBooleanMethod(cl, symbols.dataItemFeatureClass, symbols.dataItemCloneMode, "CloneMode(DataItemFeature)")
             hookBooleanMethod(cl, CLONE_ENTRY, "support", "CloneMode(CloneModuleEntry.support)")
             hookBooleanMethod(cl, MORE_CLONE_ENTRY, "support", "CloneMode(MoreCloneModuleEntry.support)")
         }
         if (Config.isCinematicMode(remotePrefs)) {
-            hookBooleanMethod(cl, COMMON_CLASS, "D2", "CinematicMode(Common.D2)")
+            hookBooleanMethod(cl, symbols.commonClass, symbols.commonCinematicMode, "CinematicMode(Common)")
             hookBooleanMethod(cl, CINEMATIC_ENTRY, "support", "CinematicMode(CinematicModuleEntry.support)")
         }
         if (Config.isCinemasterMode(remotePrefs)) {
-            hookBooleanMethod(cl, COMMON_CLASS, "B2", "CinemasterMode(Common.B2)")
+            hookBooleanMethod(cl, symbols.commonClass, symbols.commonCinemasterMode, "CinemasterMode(Common)")
             hookBooleanMethod(cl, CINEMASTER_ENTRY, "support", "CinemasterMode(CinemasterModuleEntry.support)")
         }
 
-        // 8. Intercept runtime Common subclass returned by bs.e.k() in case peridot overrides any method
-        hookRuntimeCommonSubclass(cl)
+        // 8. Intercept runtime Common subclass returned by device loader in case device overrides any method
+        hookRuntimeCommonSubclass(cl, symbols)
 
-        // 9. Crash fix: prevent getActualOpenCameraId (C2.c.c) from returning -1 (e.g. Street 0xe1)
+        // 9. Crash fix: prevent getActualOpenCameraId from returning -1 (e.g. Street 0xe1)
         //    and route Leica Essential (0x100) to main rear camera (0) + ALGO_UP_NORMAL (0x9005)
-        hookCameraIdFallback(cl)
+        hookCameraIdFallback(cl, symbols)
         if (Config.isLegendaryMode(remotePrefs)) {
-            hookLegendaryOperatingMode(cl)
+            hookLegendaryOperatingMode(cl, symbols)
         }
     }
 
-    private fun hookCameraIdFallback(cl: ClassLoader) {
+    private fun hookCameraIdFallback(cl: ClassLoader, symbols: CameraSymbols) {
+        val className = symbols.actualCameraIdClass ?: return logMissing("CameraIdFallback")
+        val methodName = symbols.actualCameraIdMethod ?: return logMissing("CameraIdFallback")
         runCatching {
-            val clazz = cl.loadClass(ACTUAL_CAMERA_ID_CLASS)
+            val clazz = cl.loadClass(className)
             val method = clazz.getDeclaredMethod(
-                "c",
+                methodName,
                 Int::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType,
                 Boolean::class.javaPrimitiveType,
             )
+            // Resolve Camera2DataContainer.getInstance().getMainBackCameraId()/getMainFrontCameraId()
+            // so devices where physical main back != 0 (e.g. myron main wide = 2) get the real physical ID.
+            val containerClass = symbols.cameraDataContainerClass?.let { runCatching { cl.loadClass(it) }.getOrNull() }
+            val containerInst = if (containerClass != null && symbols.cameraDataContainerInstance != null) {
+                runCatching { containerClass.getDeclaredMethod(symbols.cameraDataContainerInstance) }.getOrNull()
+            } else null
+            val mainBackMethod = if (containerClass != null && symbols.mainBackCameraIdMethod != null) {
+                runCatching { containerClass.getDeclaredMethod(symbols.mainBackCameraIdMethod) }.getOrNull()
+            } else null
+            val mainFrontMethod = if (containerClass != null && symbols.mainFrontCameraIdMethod != null) {
+                runCatching { containerClass.getDeclaredMethod(symbols.mainFrontCameraIdMethod) }.getOrNull()
+            } else null
+
+            fun resolveFallbackId(reqFacing: Int): Int {
+                val container = runCatching { containerInst?.invoke(null) }.getOrNull()
+                if (container != null) {
+                    val m = if (reqFacing == 1) mainFrontMethod else mainBackMethod
+                    val id = runCatching { m?.invoke(container) as? Int }.getOrNull()
+                    if (id != null && id >= 0) return id
+                }
+                return reqFacing.coerceAtLeast(0)
+            }
+
             if (hookedMethods.add(method)) {
                 module.deoptimize(method)
                 module.hook(method).intercept { chain: Chain ->
-                    val reqId = (chain.getArg(0) as? Int)?.takeIf { it >= 0 } ?: 0
+                    val reqFacing = (chain.getArg(0) as? Int)?.takeIf { it >= 0 } ?: 0
                     val mode = chain.getArg(1) as? Int ?: 0
-                    val res = chain.proceed() as? Int ?: return@intercept reqId
+                    val res = chain.proceed() as? Int ?: return@intercept resolveFallbackId(reqFacing)
                     if (res < 0) {
-                        Log.i(TAG, "Fixed invalid cameraId -1 for mode=0x${mode.toString(16)} -> fallback $reqId")
-                        return@intercept reqId
+                        val fallback = resolveFallbackId(reqFacing)
+                        Log.i(TAG, "Fixed invalid cameraId -1 for mode=0x${mode.toString(16)} (facing=$reqFacing) -> fallback $fallback")
+                        return@intercept fallback
                     }
-                    // Leica Essential (0x100) fails SAT session on peridot cid=3; force main rear camera 0
-                    if (mode == MODE_LEGENDARY && reqId == 0 && res != 0) {
-                        Log.i(TAG, "Redirecting Leica Essential (0x100) cameraId $res -> 0")
-                        return@intercept 0
+                    if (mode == MODE_LEGENDARY && reqFacing == 0) {
+                        val mainBack = resolveFallbackId(0)
+                        if (res != mainBack) {
+                            Log.i(TAG, "Redirecting Leica Essential (0x100) cameraId $res -> $mainBack")
+                            return@intercept mainBack
+                        }
                     }
                     res
                 }
-                Log.i(TAG, "Hooked CameraIdFallback ($ACTUAL_CAMERA_ID_CLASS.c) [-1 -> main, 0x100 -> 0]")
+                Log.i(
+                    TAG,
+                    "Hooked CameraIdFallback ($className.$methodName) [container=${symbols.cameraDataContainerClass}.${symbols.mainBackCameraIdMethod}/${symbols.mainFrontCameraIdMethod}]",
+                )
             }
         }.onFailure {
-            Log.w(TAG, "Failed to hook $ACTUAL_CAMERA_ID_CLASS.c: ${it.message}")
+            Log.w(TAG, "Failed to hook CameraIdFallback ($className.$methodName): ${it.message}")
         }
     }
 
-    private fun hookFastshotColorFix(cl: ClassLoader) {
+    private fun hookFastshotColorFix(cl: ClassLoader, symbols: CameraSymbols) {
+        val methodName = symbols.streetDeviceMethod ?: return logMissing("FastshotColorFix")
+        val paramClassName = symbols.streetDeviceParamClass ?: return logMissing("FastshotColorFix")
+        val configsGetterName = symbols.streetConfigsGetter ?: return logMissing("FastshotColorFix")
+        val configsClassName = symbols.streetConfigsClass ?: return logMissing("FastshotColorFix")
+        val sessionFieldName = symbols.streetSessionParamsField ?: return logMissing("FastshotColorFix")
+        val sessionClassName = symbols.streetSessionParamsClass ?: return logMissing("FastshotColorFix")
+        val setTagName = symbols.streetSetTagMethod ?: return logMissing("FastshotColorFix")
+        val tagHolderName = symbols.streetTagHolderClass ?: return logMissing("FastshotColorFix")
+        val tagFieldName = symbols.streetTagField ?: return logMissing("FastshotColorFix")
+        val vendorTagClassName = symbols.vendorTagClass ?: return logMissing("FastshotColorFix")
+
         runCatching {
             val streetDevClass = cl.loadClass(STREET_DEVICE_CLASS)
-            val m6lClass = cl.loadClass("m6.l")
-            val qMethod = streetDevClass.getDeclaredMethod("q", m6lClass)
-            val j0Method = m6lClass.getMethod("J0")
-            val n9i0Class = cl.loadClass("n9.i0")
-            val bField = n9i0Class.getDeclaredField("b").apply { isAccessible = true }
-            val n9j1Class = cl.loadClass("n9.J1")
-            val laE0Class = cl.loadClass("la.E0")
-            val laZ0Class = cl.loadClass("la.z0")
-            val zTag = laZ0Class.getDeclaredField("Z").apply { isAccessible = true }.get(null)
-            val aMethod = n9j1Class.getDeclaredMethod("a", laE0Class, Any::class.java)
+            val paramClass = cl.loadClass(paramClassName)
+            val qMethod = streetDevClass.getDeclaredMethod(methodName, paramClass)
+            val configsGetter = paramClass.getMethod(configsGetterName)
+            val configsClass = cl.loadClass(configsClassName)
+            val sessionField = configsClass.getDeclaredField(sessionFieldName).apply { isAccessible = true }
+            val sessionClass = cl.loadClass(sessionClassName)
+            val vendorTagClass = cl.loadClass(vendorTagClassName)
+            val tagHolderClass = cl.loadClass(tagHolderName)
+            val zTag = tagHolderClass.getDeclaredField(tagFieldName).apply { isAccessible = true }.get(null)
+            val setTagMethod = sessionClass.getDeclaredMethod(setTagName, vendorTagClass, Any::class.java)
 
             if (hookedMethods.add(qMethod)) {
                 module.deoptimize(qMethod)
                 module.hook(qMethod).intercept { chain: Chain ->
                     val arg = chain.getArg(0)
                     if (arg != null && zTag != null) {
-                        val configs = j0Method.invoke(arg)
-                        val sessionParams = if (configs != null) bField.get(configs) else null
+                        val configs = configsGetter.invoke(arg)
+                        val sessionParams = if (configs != null) sessionField.get(configs) else null
                         if (sessionParams != null) {
-                            aMethod.invoke(sessionParams, zTag, MODE_PHOTO)
-                            Log.i(TAG, "Fastshot color fix: spoofed StreetModuleDevice.q tag 0xe1 -> 0xa3")
+                            setTagMethod.invoke(sessionParams, zTag, MODE_PHOTO)
+                            Log.i(TAG, "Fastshot color fix: spoofed StreetModuleDevice.$methodName tag 0xe1 -> 0xa3")
                             return@intercept null
                         }
                     }
                     chain.proceed()
                 }
-                Log.i(TAG, "Hooked FastshotColorFix ($STREET_DEVICE_CLASS.q [0xe1 -> 0xa3])")
+                Log.i(TAG, "Hooked FastshotColorFix ($STREET_DEVICE_CLASS.$methodName [0xe1 -> 0xa3])")
             }
         }.onFailure {
             Log.w(TAG, "Failed to hook FastshotColorFix: ${it.message}")
         }
     }
 
-    private fun hookLegendaryOperatingMode(cl: ClassLoader) {
+    private fun hookLegendaryOperatingMode(cl: ClassLoader, symbols: CameraSymbols) {
+        val devClassName = symbols.legendaryDeviceClass ?: return logMissing("LegendaryOperatingMode")
+        val methodName = symbols.legendaryDeviceMethod ?: return logMissing("LegendaryOperatingMode")
+        val paramClassName = symbols.legendaryDeviceParamClass ?: return logMissing("LegendaryOperatingMode")
+
         runCatching {
-            val devClass = cl.loadClass(LEGENDARY_DEVICE_CLASS)
-            val paramClass = cl.loadClass(MODULE_DEVICE_PARAM_CLASS)
-            val bField = devClass.getDeclaredField("b").apply { isAccessible = true }
-            val jMethod = devClass.getDeclaredMethod("j", paramClass)
-            if (hookedMethods.add(jMethod)) {
-                module.deoptimize(jMethod)
-                module.hook(jMethod).intercept { chain: Chain ->
+            val devClass = cl.loadClass(devClassName)
+            val paramClass = cl.loadClass(paramClassName)
+            val variantField = runCatching {
+                devClass.getDeclaredField("b").takeIf { it.type == Int::class.javaPrimitiveType }
+                    ?.apply { isAccessible = true }
+            }.getOrNull()
+            val targetMethod = devClass.getDeclaredMethod(methodName, paramClass)
+            if (hookedMethods.add(targetMethod)) {
+                module.deoptimize(targetMethod)
+                module.hook(targetMethod).intercept { chain: Chain ->
                     val self = chain.thisObject
-                    val variant = if (self != null) bField.getInt(self) else -1
-                    if (variant == 0) {
-                        Log.i(TAG, "Overriding LegendaryModuleDevice.j() -> 0x9005 (ALGO_UP_NORMAL)")
+                    val shouldOverride = if (variantField != null && self != null) {
+                        variantField.getInt(self) == 0
+                    } else {
+                        true
+                    }
+                    if (shouldOverride) {
+                        Log.i(TAG, "Overriding $devClassName.$methodName() -> 0x9005 (ALGO_UP_NORMAL)")
                         return@intercept OP_MODE_ALGO_UP_NORMAL
                     }
                     chain.proceed()
                 }
-                Log.i(TAG, "Hooked LegendaryOperatingMode ($LEGENDARY_DEVICE_CLASS.j -> 0x9005)")
+                Log.i(TAG, "Hooked LegendaryOperatingMode ($devClassName.$methodName -> 0x9005)")
             }
         }.onFailure {
-            Log.w(TAG, "Failed to hook $LEGENDARY_DEVICE_CLASS.j: ${it.message}")
+            Log.w(TAG, "Failed to hook LegendaryOperatingMode ($devClassName.$methodName): ${it.message}")
         }
     }
 
-    private fun hookSystemProperties(cl: ClassLoader) {
+    private fun hookSystemProperties(cl: ClassLoader, symbols: CameraSymbols) {
+        val sysPropClass = symbols.sysPropClass ?: return logMissing("SystemProperties")
         val wantLccTheme = Config.isLeicaTheme(remotePrefs) || Config.isForceLeicaTopIcon(remotePrefs)
         val wantLab = Config.isLabOptions(remotePrefs)
         val wantPolaroid = Config.isPolaroidMode(remotePrefs)
@@ -277,21 +328,28 @@ class LeicaCameraHook(private val module: XposedModule) {
         val want10Bit = Config.isPreview10Bit(remotePrefs)
 
         if (wantLccTheme) {
-            runCatching {
-                val clazz = cl.loadClass(SYS_PROP_HELPER_CLASS)
-                val method = clazz.getDeclaredMethod("b", String::class.java, String::class.java)
-                module.deoptimize(method)
-                module.hook(method).intercept { chain: Chain ->
-                    val key = chain.getArg(0) as? String
-                    if (key == "ro.theme_customize") {
-                        Log.i(TAG, "Spoofing ro.theme_customize = LCC")
-                        return@intercept "LCC"
+            val getStrMethod = symbols.sysPropGetString
+            if (getStrMethod != null) {
+                runCatching {
+                    val clazz = cl.loadClass(sysPropClass)
+                    val method = clazz.getDeclaredMethod(getStrMethod, String::class.java, String::class.java)
+                    if (hookedMethods.add(method)) {
+                        module.deoptimize(method)
+                        module.hook(method).intercept { chain: Chain ->
+                            val key = chain.getArg(0) as? String
+                            if (key == "ro.theme_customize") {
+                                Log.i(TAG, "Spoofing ro.theme_customize = LCC")
+                                return@intercept "LCC"
+                            }
+                            chain.proceed()
+                        }
+                        Log.i(TAG, "Hooked SystemProperties ($sysPropClass.$getStrMethod) [ro.theme_customize=LCC]")
                     }
-                    chain.proceed()
+                }.onFailure {
+                    Log.w(TAG, "Failed to hook $sysPropClass.$getStrMethod: ${it.message}")
                 }
-                Log.i(TAG, "Hooked SystemProperties ($SYS_PROP_HELPER_CLASS.b) [ro.theme_customize=LCC]")
-            }.onFailure {
-                Log.w(TAG, "Failed to hook $SYS_PROP_HELPER_CLASS.b: ${it.message}")
+            } else {
+                logMissing("SystemProperties.getString")
             }
         }
 
@@ -305,80 +363,100 @@ class LeicaCameraHook(private val module: XposedModule) {
         }
         if (boolOverrides.isEmpty()) return
 
+        val getBoolMethod = symbols.sysPropGetBool ?: return logMissing("SystemProperties.getBool")
         runCatching {
-            val clazz = cl.loadClass(SYS_PROP_HELPER_CLASS)
-            val method = clazz.getDeclaredMethod("c", String::class.java, Boolean::class.javaPrimitiveType)
-            module.deoptimize(method)
-            module.hook(method).intercept { chain: Chain ->
-                val key = chain.getArg(0) as? String
-                val forced = if (key != null) boolOverrides[key] else null
-                if (forced != null) {
-                    Log.i(TAG, "Spoofing $key = $forced")
-                    return@intercept forced
-                }
-                chain.proceed()
-            }
-            Log.i(TAG, "Hooked SystemProperties ($SYS_PROP_HELPER_CLASS.c) keys=${boolOverrides.keys}")
-        }.onFailure {
-            Log.w(TAG, "Failed to hook $SYS_PROP_HELPER_CLASS.c: ${it.message}")
-        }
-    }
-
-    private fun hookVideoFilter4K60Caps(cl: ClassLoader) {
-        runCatching {
-            val capsClass = cl.loadClass(CAMERA_CAPS_CLASS)
-            val capsUtilClass = cl.loadClass(CAMERA_CAPS_UTIL_CLASS)
-
-            // n9.g.j2(n9.f) -> true (unlocks 0x800 4K + 0x3c 60fps in ComponentConfigVideoQuality)
-            val j2 = capsUtilClass.getDeclaredMethod("j2", capsClass)
-            if (hookedMethods.add(j2)) {
-                module.deoptimize(j2)
-                module.hook(j2).intercept { chain: Chain -> chain.getArg(0) != null }
-                Log.i(TAG, "Hooked VideoFilter4K60(n9.g.j2) -> true")
-            }
-
-            // n9.f.W0(la.E0) -> return empty ArrayList for la.x0.C2 (video filter quality cap list)
-            // so s2.h0 falls into the n9.g.j2() 4K60 branch instead of HAL's [720p30, 1080p30] list
-            val laE0Class = cl.loadClass("la.E0")
-            val laX0Class = cl.loadClass("la.x0")
-            val c2Tag = laX0Class.getDeclaredField("C2").apply { isAccessible = true }.get(null)
-            val w0 = capsClass.getDeclaredMethod("W0", laE0Class)
-            if (hookedMethods.add(w0)) {
-                module.deoptimize(w0)
-                module.hook(w0).intercept { chain: Chain ->
-                    val tag = chain.getArg(0)
-                    if (tag != null && tag === c2Tag) {
-                        Log.i(TAG, "VideoFilter4K60: bypassing HAL C2 quality cap list")
-                        return@intercept java.util.ArrayList<Int>()
+            val clazz = cl.loadClass(sysPropClass)
+            val method = clazz.getDeclaredMethod(getBoolMethod, String::class.java, Boolean::class.javaPrimitiveType)
+            if (hookedMethods.add(method)) {
+                module.deoptimize(method)
+                module.hook(method).intercept { chain: Chain ->
+                    val key = chain.getArg(0) as? String
+                    val forced = if (key != null) boolOverrides[key] else null
+                    if (forced != null) {
+                        Log.i(TAG, "Spoofing $key = $forced")
+                        return@intercept forced
                     }
                     chain.proceed()
                 }
-                Log.i(TAG, "Hooked VideoFilter4K60(n9.f.W0[C2]) -> empty")
+                Log.i(TAG, "Hooked SystemProperties ($sysPropClass.$getBoolMethod) keys=${boolOverrides.keys}")
+            }
+        }.onFailure {
+            Log.w(TAG, "Failed to hook $sysPropClass.$getBoolMethod: ${it.message}")
+        }
+    }
+
+    private fun hookVideoFilter4K60Caps(cl: ClassLoader, symbols: CameraSymbols) {
+        val capsClassName = symbols.cameraCapsClass ?: return logMissing("VideoFilter4K60Caps")
+        val capsUtilClassName = symbols.cameraCapsUtilClass
+        val j2Name = symbols.capsUtilVideoFilter4K60
+        val qListMethodName = symbols.capsQualityListMethod
+        val vendorTagClassName = symbols.vendorTagClass
+        val masterTagClassName = symbols.masterFilterQualityTagClass
+        val masterTagFieldName = symbols.masterFilterQualityTagField
+
+        runCatching {
+            val capsClass = cl.loadClass(capsClassName)
+
+            if (capsUtilClassName != null && j2Name != null) {
+                val capsUtilClass = cl.loadClass(capsUtilClassName)
+                val j2 = capsUtilClass.getDeclaredMethod(j2Name, capsClass)
+                if (hookedMethods.add(j2)) {
+                    module.deoptimize(j2)
+                    module.hook(j2).intercept { chain: Chain -> chain.getArg(0) != null }
+                    Log.i(TAG, "Hooked VideoFilter4K60($capsUtilClassName.$j2Name) -> true")
+                }
+            } else {
+                logMissing("VideoFilter4K60(CapsUtil)")
+            }
+
+            if (qListMethodName != null && vendorTagClassName != null &&
+                masterTagClassName != null && masterTagFieldName != null
+            ) {
+                val vendorTagClass = cl.loadClass(vendorTagClassName)
+                val tagHolderClass = cl.loadClass(masterTagClassName)
+                val masterTag = tagHolderClass.getDeclaredField(masterTagFieldName).apply { isAccessible = true }.get(null)
+                val qListMethod = capsClass.getDeclaredMethod(qListMethodName, vendorTagClass)
+                if (hookedMethods.add(qListMethod)) {
+                    module.deoptimize(qListMethod)
+                    module.hook(qListMethod).intercept { chain: Chain ->
+                        val tag = chain.getArg(0)
+                        if (tag != null && tag === masterTag) {
+                            Log.i(TAG, "VideoFilter4K60: bypassing HAL MasterFilter.quality cap list")
+                            return@intercept java.util.ArrayList<Int>()
+                        }
+                        chain.proceed()
+                    }
+                    Log.i(TAG, "Hooked VideoFilter4K60($capsClassName.$qListMethodName[$masterTagClassName.$masterTagFieldName]) -> empty")
+                }
+            } else {
+                logMissing("VideoFilter4K60(QualityCapList)")
             }
         }.onFailure {
             Log.w(TAG, "Failed to hook VideoFilter4K60Caps: ${it.message}")
         }
     }
 
-    private fun hookHideBrokenVideoFilters(cl: ClassLoader) {
+    private fun hookHideBrokenVideoFilters(cl: ClassLoader, symbols: CameraSymbols) {
+        val className = symbols.masterFilterClass ?: return logMissing("HideBrokenVideoFilters")
+        val methodName = symbols.masterFilterMethod ?: return logMissing("HideBrokenVideoFilters")
+
         runCatching {
-            val clazz = cl.loadClass(MASTER_FILTER_CLASS)
-            val mMethod = clazz.getDeclaredMethod("m", Int::class.javaPrimitiveType)
-            val filterInfoClass = cl.loadClass("j3.b")
-            val bField = filterInfoClass.getDeclaredField("b").apply { isAccessible = true }
-            if (hookedMethods.add(mMethod)) {
-                module.deoptimize(mMethod)
-                module.hook(mMethod).intercept { chain: Chain ->
+            val clazz = cl.loadClass(className)
+            val targetMethod = clazz.getDeclaredMethod(methodName, Int::class.javaPrimitiveType)
+            if (hookedMethods.add(targetMethod)) {
+                module.deoptimize(targetMethod)
+                module.hook(targetMethod).intercept { chain: Chain ->
                     val mode = chain.getArg(0) as? Int ?: 0
                     val res = chain.proceed()
-                    if (mode == MODE_VIDEO && res is java.util.ArrayList<*>) {
+                    if (mode == MODE_VIDEO && res is java.util.ArrayList<*> && res.isNotEmpty()) {
+                        val idField = resolveFilterIdField(res) ?: return@intercept res
                         val allIds = res.mapNotNull { item ->
-                            if (item != null) runCatching { bField.getInt(item) }.getOrNull() else null
+                            if (item != null) runCatching { idField.getInt(item) }.getOrNull() else null
                         }
                         val filtered = java.util.ArrayList<Any>()
                         for (item in res) {
                             if (item == null) continue
-                            val id = runCatching { bField.getInt(item) }.getOrDefault(-1)
+                            val id = runCatching { idField.getInt(item) }.getOrDefault(-1)
                             if (id !in BROKEN_VIDEO_FILTER_IDS) {
                                 filtered.add(item)
                             }
@@ -388,106 +466,161 @@ class LeicaCameraHook(private val module: XposedModule) {
                     }
                     res
                 }
-                Log.i(TAG, "Hooked HideBrokenVideoFilters ($MASTER_FILTER_CLASS.m [hide $BROKEN_VIDEO_FILTER_IDS])")
+                Log.i(TAG, "Hooked HideBrokenVideoFilters ($className.$methodName [hide $BROKEN_VIDEO_FILTER_IDS])")
             }
         }.onFailure {
             Log.w(TAG, "Failed to hook HideBrokenVideoFilters: ${it.message}")
         }
     }
 
-    private fun hookLeicaHalCapabilities(cl: ClassLoader) {
+    private fun resolveFilterIdField(items: List<*>): Field? {
+        filterIdField?.let { return it }
+        val sample = items.firstOrNull { it != null } ?: return null
+        val intFields = sample.javaClass.declaredFields
+            .filter { it.type == Int::class.javaPrimitiveType && !java.lang.reflect.Modifier.isStatic(it.modifiers) }
+            .onEach { it.isAccessible = true }
+
+        // Find the int field whose values across the returned filter list match known Leica video filter IDs (e.g. 512=Original)
+        val best = intFields.maxByOrNull { field ->
+            items.count { item ->
+                item != null && runCatching { field.getInt(item) in KNOWN_VIDEO_FILTER_IDS }.getOrDefault(false)
+            }
+        }
+        val hits = if (best != null) {
+            items.count { item ->
+                item != null && runCatching { best.getInt(item) in KNOWN_VIDEO_FILTER_IDS }.getOrDefault(false)
+            }
+        } else 0
+        if (best != null && hits >= 2) {
+            filterIdField = best
+            Log.i(TAG, "Resolved FilterInfo ID field: ${sample.javaClass.name}.${best.name} (matched $hits/${items.size})")
+            return best
+        }
+        return null
+    }
+
+    private fun hookLeicaHalCapabilities(cl: ClassLoader, symbols: CameraSymbols) {
+        val capsClassName = symbols.cameraCapsClass ?: return logMissing("LeicaHalCapabilities")
+        val capsUtilClassName = symbols.cameraCapsUtilClass ?: return logMissing("LeicaHalCapabilities")
+
         runCatching {
-            val capsClass = cl.loadClass(CAMERA_CAPS_CLASS)
-            val capsUtilClass = cl.loadClass(CAMERA_CAPS_UTIL_CLASS)
+            val capsClass = cl.loadClass(capsClassName)
+            val capsUtilClass = cl.loadClass(capsUtilClassName)
 
-            val h2 = capsUtilClass.getDeclaredMethod("H2", capsClass)
-            if (hookedMethods.add(h2)) {
-                module.deoptimize(h2)
-                module.hook(h2).intercept { chain: Chain -> chain.getArg(0) != null }
-                Log.i(TAG, "Hooked LeicaTopIcon(n9.g.H2) -> true")
-            }
-
-            val i2 = capsUtilClass.getDeclaredMethod("I2", capsClass)
-            if (hookedMethods.add(i2)) {
-                module.deoptimize(i2)
-                module.hook(i2).intercept { chain: Chain -> chain.getArg(0) != null }
-                Log.i(TAG, "Hooked LeicaTopIcon(n9.g.I2) -> true")
-            }
-
-            val g0 = capsClass.getDeclaredMethod("G0", Int::class.javaPrimitiveType)
-            if (hookedMethods.add(g0)) {
-                module.deoptimize(g0)
-                module.hook(g0).intercept { chain: Chain ->
-                    val bit = chain.getArg(0) as? Int
-                    if (bit == 0 || bit == 2 || bit == 3) true else chain.proceed()
+            val h2Name = symbols.capsUtilCvTypeH2
+            if (h2Name != null) {
+                val h2 = capsUtilClass.getDeclaredMethod(h2Name, capsClass)
+                if (hookedMethods.add(h2)) {
+                    module.deoptimize(h2)
+                    module.hook(h2).intercept { chain: Chain -> chain.getArg(0) != null }
+                    Log.i(TAG, "Hooked LeicaTopIcon($capsUtilClassName.$h2Name) -> true")
                 }
-                Log.i(TAG, "Hooked LeicaTopIcon(n9.f.G0[0,2,3]) -> true")
+            } else {
+                logMissing("LeicaTopIcon(CvTypeH2)")
+            }
+
+            val i2Name = symbols.capsUtilCvTypeI2
+            if (i2Name != null) {
+                val i2 = capsUtilClass.getDeclaredMethod(i2Name, capsClass)
+                if (hookedMethods.add(i2)) {
+                    module.deoptimize(i2)
+                    module.hook(i2).intercept { chain: Chain -> chain.getArg(0) != null }
+                    Log.i(TAG, "Hooked LeicaTopIcon($capsUtilClassName.$i2Name) -> true")
+                }
+            } else {
+                logMissing("LeicaTopIcon(CvTypeI2)")
+            }
+
+            val bitMethodName = symbols.capsCvTypeBitMethod
+            if (bitMethodName != null) {
+                val g0 = capsClass.getDeclaredMethod(bitMethodName, Int::class.javaPrimitiveType)
+                if (hookedMethods.add(g0)) {
+                    module.deoptimize(g0)
+                    module.hook(g0).intercept { chain: Chain ->
+                        val bit = chain.getArg(0) as? Int
+                        if (bit == 0 || bit == 2 || bit == 3) true else chain.proceed()
+                    }
+                    Log.i(TAG, "Hooked LeicaTopIcon($capsClassName.$bitMethodName[0,2,3]) -> true")
+                }
+            } else {
+                logMissing("LeicaTopIcon(CvTypeBit)")
             }
         }.onFailure {
             Log.w(TAG, "Failed to hook HAL CvType capabilities: ${it.message}")
         }
     }
 
-    private fun hookRuntimeCommonSubclass(cl: ClassLoader) {
+    private fun hookRuntimeCommonSubclass(cl: ClassLoader, symbols: CameraSymbols) {
+        val loaderClassName = symbols.deviceLoaderClass ?: return logMissing("RuntimeCommonLoader")
+        val loaderMethodName = symbols.deviceLoaderMethod ?: return logMissing("RuntimeCommonLoader")
+        val commonClassName = symbols.commonClass
+
         runCatching {
-            val loaderClass = cl.loadClass(DEVICE_LOADER_CLASS)
-            val kMethod = loaderClass.getDeclaredMethod("k")
-            module.deoptimize(kMethod)
-            module.hook(kMethod).intercept { chain: Chain ->
-                val instance = chain.proceed()
-                if (instance != null) {
-                    val runtimeClass = instance.javaClass
-                    if (runtimeClass.name != COMMON_CLASS) {
-                        if (Config.isLeicaWatermark(remotePrefs)) {
-                            hookDeclaredBooleanIfPresent(runtimeClass, "V2", "RuntimeCommon.V2")
-                        }
-                        if (Config.isLeicaTheme(remotePrefs)) {
-                            hookDeclaredBooleanIfPresent(runtimeClass, "M4", "RuntimeCommon.M4")
-                            hookDeclaredBooleanIfPresent(runtimeClass, "w9", "RuntimeCommon.w9")
-                        }
-                        if (Config.isLeicaShutterAndCv(remotePrefs)) {
-                            hookDeclaredBooleanIfPresent(runtimeClass, "v4", "RuntimeCommon.v4")
-                        }
-                        if (Config.isUnlockVideoFilterLimit(remotePrefs)) {
-                            hookDeclaredBooleanIfPresent(runtimeClass, "w4", "RuntimeCommon.w4")
-                            hookDeclaredBooleanIfPresent(runtimeClass, "m2", "RuntimeCommon.m2")
-                        }
-                        if (Config.isLegendaryMode(remotePrefs)) {
-                            hookDeclaredBooleanIfPresent(runtimeClass, "j5", "RuntimeCommon.j5")
-                        }
-                        if (Config.isStreetMode(remotePrefs)) {
-                            hookDeclaredBooleanIfPresent(runtimeClass, "O3", "RuntimeCommon.O3")
-                        }
-                        if (Config.isCinematicMode(remotePrefs)) {
-                            hookDeclaredBooleanIfPresent(runtimeClass, "D2", "RuntimeCommon.D2")
-                        }
-                        if (Config.isCinemasterMode(remotePrefs)) {
-                            hookDeclaredBooleanIfPresent(runtimeClass, "B2", "RuntimeCommon.B2")
+            val loaderClass = cl.loadClass(loaderClassName)
+            val kMethod = loaderClass.getDeclaredMethod(loaderMethodName)
+            if (hookedMethods.add(kMethod)) {
+                module.deoptimize(kMethod)
+                module.hook(kMethod).intercept { chain: Chain ->
+                    val instance = chain.proceed()
+                    if (instance != null) {
+                        val runtimeClass = instance.javaClass
+                        if (runtimeClass.name != commonClassName) {
+                            if (Config.isLeicaWatermark(remotePrefs)) {
+                                hookDeclaredBooleanIfPresent(runtimeClass, symbols.commonLeicaWatermark, "RuntimeCommon.LeicaWatermark")
+                            }
+                            if (Config.isLeicaTheme(remotePrefs)) {
+                                hookDeclaredBooleanIfPresent(runtimeClass, symbols.commonRedTheme1, "RuntimeCommon.RedTheme1")
+                                hookDeclaredBooleanIfPresent(runtimeClass, symbols.commonRedTheme2, "RuntimeCommon.RedTheme2")
+                            }
+                            if (Config.isLeicaShutterAndCv(remotePrefs)) {
+                                hookDeclaredBooleanIfPresent(runtimeClass, symbols.commonShutterAndCv, "RuntimeCommon.ShutterAndCv")
+                            }
+                            if (Config.isUnlockVideoFilterLimit(remotePrefs)) {
+                                hookDeclaredBooleanIfPresent(runtimeClass, symbols.commonVideoFilter60Fps, "RuntimeCommon.VideoFilter60Fps")
+                                hookDeclaredBooleanIfPresent(runtimeClass, symbols.commonVideoFilter4K, "RuntimeCommon.VideoFilter4K")
+                            }
+                            if (Config.isLegendaryMode(remotePrefs)) {
+                                hookDeclaredBooleanIfPresent(runtimeClass, symbols.commonLegendaryMode, "RuntimeCommon.LegendaryMode")
+                            }
+                            if (Config.isStreetMode(remotePrefs)) {
+                                hookDeclaredBooleanIfPresent(runtimeClass, symbols.commonStreetMode, "RuntimeCommon.StreetMode")
+                            }
+                            if (Config.isCinematicMode(remotePrefs)) {
+                                hookDeclaredBooleanIfPresent(runtimeClass, symbols.commonCinematicMode, "RuntimeCommon.CinematicMode")
+                            }
+                            if (Config.isCinemasterMode(remotePrefs)) {
+                                hookDeclaredBooleanIfPresent(runtimeClass, symbols.commonCinemasterMode, "RuntimeCommon.CinemasterMode")
+                            }
                         }
                     }
+                    instance
                 }
-                instance
+                Log.i(TAG, "Hooked runtime Common loader ($loaderClassName.$loaderMethodName)")
             }
-            Log.i(TAG, "Hooked runtime Common loader ($DEVICE_LOADER_CLASS.k)")
         }.onFailure {
-            Log.w(TAG, "Failed to hook $DEVICE_LOADER_CLASS.k: ${it.message}")
+            Log.w(TAG, "Failed to hook $loaderClassName.$loaderMethodName: ${it.message}")
         }
     }
 
-    private fun hookBooleanMethod(cl: ClassLoader, className: String, methodName: String, label: String) {
+    private fun hookBooleanMethod(cl: ClassLoader, className: String?, methodName: String?, label: String) {
+        if (className == null || methodName == null) {
+            logMissing(label)
+            return
+        }
         runCatching {
             val clazz = cl.loadClass(className)
             val method = clazz.getDeclaredMethod(methodName)
-            installReturnTrueHook(method, label)
+            installReturnTrueHook(method, "$label ($className.$methodName)")
         }.onFailure {
             Log.w(TAG, "Failed to hook $label ($className.$methodName): ${it.message}")
         }
     }
 
-    private fun hookDeclaredBooleanIfPresent(clazz: Class<*>, methodName: String, label: String) {
+    private fun hookDeclaredBooleanIfPresent(clazz: Class<*>, methodName: String?, label: String) {
+        if (methodName == null) return
         runCatching {
             val method = clazz.getDeclaredMethod(methodName)
-            installReturnTrueHook(method, "$label[${clazz.simpleName}]")
+            installReturnTrueHook(method, "$label[${clazz.simpleName}.$methodName]")
         }
     }
 
@@ -496,5 +629,9 @@ class LeicaCameraHook(private val module: XposedModule) {
         module.deoptimize(method)
         module.hook(method).intercept { _: Chain -> true }
         Log.i(TAG, "Hooked $label -> true")
+    }
+
+    private fun logMissing(label: String) {
+        Log.w(TAG, "Skipping $label: symbol not resolved in current MiuiCamera APK")
     }
 }

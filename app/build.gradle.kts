@@ -19,8 +19,8 @@ android {
         applicationId = "me.suzuki.tweaks"
         minSdk = 33
         targetSdk = 36
-        versionCode = 7
-        versionName = "3.0.1"
+        versionCode = 8
+        versionName = "3.0.2"
     }
 
     signingConfigs {
@@ -69,6 +69,6 @@ tasks.register<Zip>("bundlePeridotTweaks") {
     dependsOn("assembleRelease")
     from(rootProject.file("visual"))
     from(layout.buildDirectory.file("outputs/apk/release/app-release.apk")) { rename { "PeridotTweaks.apk" } }
-    archiveFileName.set("Peridot-Tweaks-3.0.1.zip")
+    archiveFileName.set("Peridot-Tweaks-3.0.2.zip")
     destinationDirectory.set(rootProject.layout.buildDirectory.dir("outputs"))
 }

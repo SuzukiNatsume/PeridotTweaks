@@ -1,6 +1,6 @@
 id=peridot_visual_props
 name=Peridot Tweaks
-version=3.0.1
-versionCode=7
+version=3.0.2
+versionCode=8
 author=SuzukiNatsume
 description=System UI, battery, camera and 120 fps recording. Requires LSPosed API 102.
