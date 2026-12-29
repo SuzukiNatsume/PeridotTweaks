@@ -1,10 +1,10 @@
-# Peridot Tweaks 3.0.2
+# Peridot Tweaks 3.0.3
 
 面向小米 HyperOS 的 LSPosed 与 SukiSU 综合模块，包含双卡信号堆叠、应用启动模糊与字体动画、原生电池详情、录屏 120 fps 和徕卡相机功能。
 
 ## 安装
 
-在 SukiSU 中安装 `Peridot-Tweaks-3.0.2.zip`，重启后在 LSPosed 中启用 Peridot Tweaks，并选择系统界面、设置、手机管家、相机和屏幕录制。模块设置页提供总开关及各功能的独立开关。
+在 SukiSU 中安装 `Peridot-Tweaks-3.0.3.zip`，重启后在 LSPosed 中启用 Peridot Tweaks，并选择系统界面、设置、手机管家、相机和屏幕录制。模块设置页提供总开关及各功能的独立开关。
 
 ## 实机验证环境
 
@@ -23,4 +23,4 @@
 ./gradlew bundlePeridotTweaks
 ```
 
-产物位于 `build/outputs/Peridot-Tweaks-3.0.2.zip`。
+产物位于 `build/outputs/Peridot-Tweaks-3.0.3.zip`。

@@ -72,6 +72,7 @@ public final class StackedSignal extends XposedModule {
         installVisualMaster(prefs);
         installSlotOrder(loader);
         installTintSync(loader);
+        installAnimGuard(loader);
         try {
             Class<?> flow = loader.loadClass("kotlinx.coroutines.flow.Flow");
             Method factory = loader.loadClass("kotlinx.coroutines.flow.StateFlowKt")
@@ -312,7 +313,9 @@ public final class StackedSignal extends XposedModule {
                     int tintColor = (Integer) extGetTint.invoke(null, areas, view, tintField.getInt(view));
                     float intensity = (Float) extGetDarkIntensity.invoke(
                             null, areas, view, intensityField.getFloat(view));
-                    int resolved = useTint ? tintColor : (intensity == 0f ? lightColor : darkColor);
+                    int resolved = (useTint && tintColor != 0)
+                            ? tintColor : (intensity == 0f ? lightColor : darkColor);
+                    if (resolved == 0) return result;
                     onIconTintChanged.invoke(binding, resolved, resolved);
                     onDecorTintChanged.invoke(binding, resolved);
                 } catch (Exception | LinkageError e) {
@@ -323,6 +326,58 @@ public final class StackedSignal extends XposedModule {
             Log.i(TAG, "Stacked signal tint sync installed");
         } catch (Exception | LinkageError e) {
             Log.w(TAG, "Stacked signal tint sync unavailable", e);
+        }
+    }
+
+    // MiuiStatusIconContainer runs Folme appear/disappear animations (alpha=0, scale=0.4, blur=30
+    // via View.setMiSelfBlur) once Home screen status bar animations become active after unlock.
+    // SingleBindableStatusBarComposeIconView hosts an async ComposeView whose size can be 0x0
+    // during measurement/visibility changes; StatusBarIconAnimHelper.setBlurRadius skips
+    // setMiSelfBlur(0) when width==0 || height==0 while resetting blurRadius=0, leaving the
+    // native RenderNode permanently blurred (and/or stuck at alpha=0/scale=0.4) on Home screen.
+    private void installAnimGuard(ClassLoader loader) {
+        try {
+            Class<?> modern = loader.loadClass(
+                    "com.android.systemui.statusbar.pipeline.shared.ui.view.ModernStatusBarView");
+            Class<?> composeIcon = loader.loadClass(
+                    "com.android.systemui.statusbar.pipeline.shared.ui.view.SingleBindableStatusBarComposeIconView");
+            Class<?> animCompanion = loader.loadClass(
+                    "com.android.systemui.statusbar.anim.MiuiStatusBarIconAnimatorController$Companion");
+            Class<?> folmeHandler = loader.loadClass(
+                    "com.android.systemui.statusbar.anim.MiuiStatusBarIconAnimatorController$FolmeHandler");
+            Class<?> folmeState = loader.loadClass(
+                    "com.android.systemui.statusbar.anim.MiuiStatusBarFolmeViewState");
+
+            hook(modern.getDeclaredMethod("setBlurRadius", int.class)).intercept(chain -> {
+                if (composeIcon.isInstance(chain.getThisObject()) && (Integer) chain.getArg(0) != 0) {
+                    return null;
+                }
+                return chain.proceed();
+            });
+
+            hook(animCompanion.getDeclaredMethod("initAppearAnimation", android.view.View.class))
+                    .intercept(chain -> {
+                        Object arg = chain.getArg(0);
+                        if (composeIcon.isInstance(arg)) {
+                            android.view.View v = (android.view.View) arg;
+                            v.setAlpha(1.0f);
+                            v.setScaleX(1.0f);
+                            v.setScaleY(1.0f);
+                            return null;
+                        }
+                        return chain.proceed();
+                    });
+
+            for (String m : new String[]{"appearAnimation", "hideIslandAnimation"}) {
+                try {
+                    deoptimize(folmeHandler.getDeclaredMethod(m, android.view.View.class, folmeState));
+                } catch (ReflectiveOperationException | RuntimeException e) {
+                    Log.w(TAG, "Deoptimize " + m, e);
+                }
+            }
+            Log.i(TAG, "Stacked signal anim guard installed");
+        } catch (Exception | LinkageError e) {
+            Log.w(TAG, "Stacked signal anim guard unavailable", e);
         }
     }
 }
